@@ -33,8 +33,10 @@ static int x509_name_ex_i2d(const ASN1_VALUE **val, unsigned char **out,
 static int x509_name_ex_new(ASN1_VALUE **val, const ASN1_ITEM *it);
 static void x509_name_ex_free(ASN1_VALUE **val, const ASN1_ITEM *it);
 
-static int x509_name_encode(X509_NAME *a);
-static int x509_name_canon(X509_NAME *a);
+static int x509_name_encode(const X509_NAME *a, BUF_MEM **out);
+static int x509_name_canon(const X509_NAME *a, unsigned char **canon,
+    int *canonlen);
+static int x509_name_set_canon(X509_NAME *a);
 static int asn1_string_canon(ASN1_STRING *out, const ASN1_STRING *in);
 static int i2d_name_canon(const STACK_OF(STACK_OF_X509_NAME_ENTRY) *intname,
     unsigned char **in);
@@ -101,13 +103,21 @@ static int x509_name_ex_new(ASN1_VALUE **val, const ASN1_ITEM *it)
         ERR_raise(ERR_LIB_ASN1, ERR_R_BUF_LIB);
         goto err;
     }
-    ret->modified = 1;
+    /*
+     * The encoding of an empty Name is the empty SEQUENCE, 30 00, and the
+     * canonical form of an empty Name is empty, so nothing needs computing.
+     */
+    if (!BUF_MEM_grow(ret->bytes, 2))
+        goto err;
+    ret->bytes->data[0] = 0x30;
+    ret->bytes->data[1] = 0x00;
     *val = (ASN1_VALUE *)ret;
     return 1;
 
 err:
     if (ret) {
         sk_X509_NAME_ENTRY_free(ret->entries);
+        BUF_MEM_free(ret->bytes);
         OPENSSL_free(ret);
     }
     return 0;
@@ -192,7 +202,7 @@ static int x509_name_ex_d2i(ASN1_VALUE **val,
             (void)sk_X509_NAME_ENTRY_set(entries, j, NULL);
         }
     }
-    ret = x509_name_canon(nm.x);
+    ret = x509_name_set_canon(nm.x);
     if (!ret)
         goto err;
     sk_STACK_OF_X509_NAME_ENTRY_pop_free(intname.s,
@@ -217,13 +227,13 @@ static int x509_name_ex_i2d(const ASN1_VALUE **val, unsigned char **out,
     int ret;
     X509_NAME *a = (X509_NAME *)*val;
 
+    /*
+     * A name marked modified has no valid encoding. ossl_x509_name_refresh()
+     * rebuilds it.
+     */
     if (a->modified) {
-        ret = x509_name_encode(a);
-        if (ret < 0)
-            return ret;
-        ret = x509_name_canon(a);
-        if (!ret)
-            return -1;
+        ERR_raise(ERR_LIB_X509, ERR_R_X509_LIB);
+        return -1;
     }
     ret = (int)a->bytes->length;
     if (out != NULL) {
@@ -233,7 +243,7 @@ static int x509_name_ex_i2d(const ASN1_VALUE **val, unsigned char **out,
     return ret;
 }
 
-static int x509_name_encode(X509_NAME *a)
+static int x509_name_encode(const X509_NAME *a, BUF_MEM **out)
 {
     union {
         STACK_OF(STACK_OF_X509_NAME_ENTRY) *s;
@@ -241,10 +251,11 @@ static int x509_name_encode(X509_NAME *a)
     } intname = {
         NULL
     };
-    int len;
-    unsigned char *p;
+    int len, outlen;
+    unsigned char *p, *start;
     STACK_OF(X509_NAME_ENTRY) *entries = NULL;
     X509_NAME_ENTRY *entry;
+    BUF_MEM *buf = NULL;
     int i, set = -1;
 
     intname.s = sk_STACK_OF_X509_NAME_ENTRY_new_null();
@@ -267,23 +278,34 @@ static int x509_name_encode(X509_NAME *a)
     }
     len = ASN1_item_ex_i2d(&intname.a, NULL,
         ASN1_ITEM_rptr(X509_NAME_INTERNAL), -1, -1);
-    if (!BUF_MEM_grow(a->bytes, len)) {
+    if (len < 0)
+        goto err;
+    buf = BUF_MEM_new();
+    if (buf == NULL) {
         ERR_raise(ERR_LIB_ASN1, ERR_R_BUF_LIB);
         goto err;
     }
-    p = (unsigned char *)a->bytes->data;
-    ASN1_item_ex_i2d(&intname.a,
+    if (!BUF_MEM_grow(buf, len)) {
+        ERR_raise(ERR_LIB_ASN1, ERR_R_BUF_LIB);
+        goto err;
+    }
+    p = (unsigned char *)buf->data;
+    start = p;
+    outlen = ASN1_item_ex_i2d(&intname.a,
         &p, ASN1_ITEM_rptr(X509_NAME_INTERNAL), -1, -1);
+    if (outlen != len || p != start + len)
+        goto err;
     sk_STACK_OF_X509_NAME_ENTRY_pop_free(intname.s,
         local_sk_X509_NAME_ENTRY_free);
-    a->modified = 0;
-    return len;
+    *out = buf;
+    return 1;
 cerr:
     ERR_raise(ERR_LIB_ASN1, ERR_R_CRYPTO_LIB);
 err:
+    BUF_MEM_free(buf);
     sk_STACK_OF_X509_NAME_ENTRY_pop_free(intname.s,
         local_sk_X509_NAME_ENTRY_free);
-    return -1;
+    return 0;
 }
 
 static int x509_name_ex_print(BIO *out, const ASN1_VALUE **pval,
@@ -308,21 +330,20 @@ static int x509_name_ex_print(BIO *out, const ASN1_VALUE **pval,
  * NOTE: For empty X509_NAME (NULL-DN), canon_enclen == 0 && canon_enc == NULL
  */
 
-static int x509_name_canon(X509_NAME *a)
+static int x509_name_canon(const X509_NAME *a, unsigned char **canon,
+    int *canonlen)
 {
-    unsigned char *p;
+    unsigned char *buf = NULL, *p;
     STACK_OF(STACK_OF_X509_NAME_ENTRY) *intname;
     STACK_OF(X509_NAME_ENTRY) *entries = NULL;
     X509_NAME_ENTRY *entry, *tmpentry = NULL;
-    int i, set = -1, ret = 0, len;
+    int i, set = -1, ret = 0, len, outlen;
 
-    OPENSSL_free(a->canon_enc);
-    a->canon_enc = NULL;
+    *canon = NULL;
+    *canonlen = 0;
     /* Special case: empty X509_NAME => null encoding */
-    if (sk_X509_NAME_ENTRY_num(a->entries) == 0) {
-        a->canon_enclen = 0;
+    if (sk_X509_NAME_ENTRY_num(a->entries) == 0)
         return 1;
-    }
     intname = sk_STACK_OF_X509_NAME_ENTRY_new_null();
     if (intname == NULL) {
         ERR_raise(ERR_LIB_X509, ERR_R_CRYPTO_LIB);
@@ -364,23 +385,72 @@ static int x509_name_canon(X509_NAME *a)
     len = i2d_name_canon(intname, NULL);
     if (len < 0)
         goto err;
-    a->canon_enclen = len;
 
-    p = OPENSSL_malloc(a->canon_enclen);
-    if (p == NULL)
+    buf = OPENSSL_malloc(len);
+    if (buf == NULL)
+        goto err;
+    p = buf;
+
+    outlen = i2d_name_canon(intname, &p);
+    if (outlen != len || p != buf + len)
         goto err;
 
-    a->canon_enc = p;
-
-    i2d_name_canon(intname, &p);
-
+    *canon = buf;
+    *canonlen = len;
+    buf = NULL;
     ret = 1;
 
 err:
+    OPENSSL_free(buf);
     X509_NAME_ENTRY_free(tmpentry);
     sk_STACK_OF_X509_NAME_ENTRY_pop_free(intname,
         local_sk_X509_NAME_ENTRY_pop_free);
     return ret;
+}
+
+/*
+ * x509_name_set_canon() rebuilds the canonical form of |a| from its entries.
+ * The old form is replaced only on success.
+ */
+static int x509_name_set_canon(X509_NAME *a)
+{
+    unsigned char *canon = NULL;
+    int canonlen = 0;
+
+    if (!x509_name_canon(a, &canon, &canonlen))
+        return 0;
+    OPENSSL_free(a->canon_enc);
+    a->canon_enc = canon;
+    a->canon_enclen = canonlen;
+    return 1;
+}
+
+/*
+ * ossl_x509_name_refresh() rebuilds the cached encoding and the canonical form
+ * of |a| from its entries. Both are built before either replaces the old one,
+ * so a failure leaves the name as it was.
+ */
+int ossl_x509_name_refresh(X509_NAME *a)
+{
+    BUF_MEM *bytes = NULL;
+    unsigned char *canon = NULL;
+    int canonlen = 0;
+
+    if (!x509_name_encode(a, &bytes)
+        || !x509_name_canon(a, &canon, &canonlen)) {
+        BUF_MEM_free(bytes);
+        OPENSSL_free(canon);
+        if (ERR_peek_last_error() == 0)
+            ERR_raise(ERR_LIB_X509, ERR_R_X509_LIB);
+        return 0;
+    }
+    BUF_MEM_free(a->bytes);
+    a->bytes = bytes;
+    OPENSSL_free(a->canon_enc);
+    a->canon_enc = canon;
+    a->canon_enclen = canonlen;
+    a->modified = 0;
+    return 1;
 }
 
 /* Bitmap of all the types of string that will be canonicalized. */
